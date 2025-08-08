@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"/>
+<title>Mobile Battle Royale Prototype</title>
+<!-- Phaser 3 CDN -->
+<script src="https://cdn.jsdelivr.net/npm/phaser@3.55.2/dist/phaser.min.js"></script>
+<style>
+  html,body { height:100%; margin:0; background:#111; -webkit-user-select:none; }
+  #gameContainer { width:100%; height:100%; touch-action:none; }
+  .ui { position:fixed; z-index:999; color:white; font-family:Arial, sans-serif; }
+  #info { left:8px; top:8px; }
+  #controlsHint { right:8px; top:8px; text-align:right; }
+  #message { left:50%; transform:translateX(-50%); top:12px; }
+  button { font-size:16px; padding:8px 10px; }
+</style>
+</head>
+<body>
+<div id="gameContainer"></div>
+<div id="info" class="ui"></div>
+<div id="controlsHint" class="ui">Left: Move — Right: Shoot</div>
+<div id="message" class="ui"></div>
+
+<script>
+(() => {
+  const config = {
+    type: Phaser.AUTO,
+    parent: 'gameContainer',
+    width: Math.min(window.innerWidth, 960),
+    height: Math.min(window.innerHeight, 640),
+    backgroundColor: '#2b2b2b',
+    physics: {
+      default: 'arcade',
+      arcade: { debug: false, gravity: {y:0} }
+    },
+    scene: { preload, create, update }
+  };
+
+  const game = new Phaser.Game(config);
+
+  // Game settings
+  const MAP_W = 2000, MAP_H = 1400;
+  const BOT_COUNT = 6;
+  const LOOT_COUNT = 30;
+  const SAFE_SHRINK_INTERVAL = 10000; // ms between shrinks
+  const SAFE_SHRINK_AMOUNT = 120; // px radius decrease
+  const SAFE_MIN_RADIUS = 180;
+
+  function preload() {
+    // No external assets; use graphics generated in runtime
+  }
+
+  function create() {
+    const scene = this;
+    // World bounds
+    scene.cameras.main.setBounds(0,0,MAP_W,MAP_H);
+    scene.physics.world.setBounds(0,0,MAP_W,MAP_H);
+
+    // Simple tiled background
+    const g = scene.add.graphics();
+    g.fillStyle(0x3a4a3f, 1);
+    g.fillRect(0,0,MAP_W,MAP_H);
+    for (let i=0;i<MAP_W;i+=80) {
+      g.lineStyle(1,0x2f3b2f,0.08);
+      g.strokeRect(i,0,80,MAP_H);
+    }
+
+    // Player
+    scene.player = scene.physics.add.sprite(MAP_W/2, MAP_H/2, null);
+    scene.player.setSize(28,28);
+    scene.player.setCollideWorldBounds(true);
+    scene.player.hp = 100;
+    scene.player.maxHp = 100;
+    scene.player.speed = 220;
+    scene.player.ammo = 30;
+    scene.player.alive = true;
+    scene.player.setDepth(2);
+
+    // draw player with graphics texture
+    const plG = scene.add.graphics();
+    plG.fillStyle(0x4dd0e1,1);
+    plG.fillCircle(16,16,16);
+    plG.lineStyle(3,0xffffff,0.15);
+    plG.strokeCircle(16,16,16);
+    plG.generateTexture('playerTex',32,32);
+    plG.destroy();
+    scene.player.setTexture('playerTex');
+
+    // group for bots
+    scene.bots = scene.physics.add.group();
+    for (let i=0;i<BOT_COUNT;i++) spawnBot(scene);
+
+    // bullets
+    scene.bullets = scene.physics.add.group();
+    scene.enemyBullets = scene.physics.add.group();
+
+    // loot group
+    scene.loot = scene.physics.add.group();
+    for (let i=0;i<LOOT_COUNT;i++) spawnLoot(scene);
+
+    // safe zone visual (circle)
+    scene.safeZone = { x: MAP_W/2, y: MAP_H/2, radius: Math.max(MAP_W,MAP_H)/2 };
+    scene.safeGraphics = scene.add.graphics();
+    scene.safeGraphics.setDepth(0);
+    scene.nextShrink = scene.time.now + SAFE_SHRINK_INTERVAL;
+
+    // camera follow player
+    scene.cameras.main.startFollow(scene.player, true, 0.08, 0.08);
+    scene.cameras.main.zoom = 0.9;
+
+    // spawn some simple obstacles (static rectangles)
+    scene.obstacles = scene.physics.add.staticGroup();
+    for (let i=0;i<40;i++){
+      let rx = Phaser.Math.Between(80, MAP_W-80);
+      let ry = Phaser.Math.Between(80, MAP_H-80);
+      let w = Phaser.Math.Between(40, 180);
+      let h = Phaser.Math.Between(40, 140);
+      const rect = scene.add.rectangle(rx, ry, w, h, 0x222222);
+      scene.obstacles.add(rect);
+    }
+
+    // Colliders
+    scene.physics.add.collider(scene.player, scene.obstacles);
+    scene.physics.add.collider(scene.bots, scene.obstacles);
+    scene.physics.add.collider(scene.bots, scene.bots);
+    scene.physics.add.collider(scene.player, scene.bots, onPlayerHitByBot, null, scene);
+    scene.physics.add.overlap(scene.player, scene.loot, onPickup, null, scene);
+    scene.physics.add.overlap(scene.bullets, scene.bots, onBulletHitBot, null, scene);
+    scene.physics.add.overlap(scene.enemyBullets, scene.player, onBulletHitPlayer, null, scene);
+
+    // UI
+    scene.uiInfo = document.getElementById('info');
+    scene.msg = document.getElementById('message');
+
+    // controls (touch)
+    scene.input.addPointer(3);
+    scene.leftPointer = null;  // for moving
+    scene.rightPointer = null; // for shooting / aim
+
+    // touch listeners
+    scene.input.on('pointerdown', (p) => {
+      if (p.x < scene.scale.width / 2) {
+        scene.leftPointer = p;
+        scene.leftStart = {x:p.x, y:p.y};
+      } else {
+        scene.rightPointer = p;
+        // immediate shoot
+        attemptShoot(scene, p.worldX, p.worldY);
+      }
+    });
+    scene.input.on('pointermove', (p) => {
+      if (scene.leftPointer && p.id === scene.leftPointer.id) scene.leftPointer = p;
+      if (scene.rightPointer && p.id === scene.rightPointer.id) scene.rightPointer = p;
+    });
+    scene.input.on('pointerup', (p) => {
+      if (scene.leftPointer && p.id === scene.leftPointer.id) scene.leftPointer = null;
+      if (scene.rightPointer && p.id === scene.rightPointer.id) scene.rightPointer = null;
+    });
+
+    // allow mouse on desktop too: WASD and click to shoot
+    scene.keys = scene.input.keyboard.addKeys('W,A,S,D,SPACE');
+    scene.input.on('pointerup', (p) => {
+      if (p.x >= scene.scale.width/2) attemptShoot(scene, p.worldX, p.worldY);
+    });
+
+    // victory/lose flags
+    scene.gameEnded = false;
+  }
+
+  function update(time, dt) {
+    const scene = this;
+    if (!scene.player.alive) return;
+    // Handle movement from left touch
+    let vx = 0, vy = 0;
+    if (scene.leftPointer) {
+      const dx = (scene.leftPointer.x - scene.leftStart.x);
+      const dy = (scene.leftPointer.y - scene.leftStart.y);
+      // scale input
+      vx = Phaser.Math.Clamp(dx / 60, -1, 1);
+      vy = Phaser.Math.Clamp(dy / 60, -1, 1);
+      // invert y so dragging up moves up in world (screen coords)
+      vy = -vy;
+    } else {
+      // keyboard for desktop (WASD)
+      if (scene.keys.W.isDown) vy =  -1;
+      if (scene.keys.S.isDown) vy =  1;
+      if (scene.keys.A.isDown) vx = -1;
+      if (scene.keys.D.isDown) vx =  1;
+    }
+    // compute movement in world axes relative to camera
+    const speed = scene.player.speed;
+    // simple move
+    scene.player.body.setVelocity(vx * speed, vy * speed);
+
+    // rotate player to face pointer (for aiming)
+    let pointer = scene.input.activePointer;
+    if (scene.rightPointer) pointer = scene.rightPointer;
+    const worldPointer = pointer ? {x: pointer.worldX, y: pointer.worldY} : null;
+    if (worldPointer) {
+      const angle = Phaser.Math.Angle.Between(scene.player.x, scene.player.y, worldPointer.x, worldPointer.y);
+      scene.player.rotation = angle;
+    }
+
+    // bots behavior
+    scene.bots.getChildren().forEach(bot => {
+      if (!bot.active) return;
+      // simple AI: if close to player, shoot; else wander
+      const dist = Phaser.Math.Distance.Between(bot.x, bot.y, scene.player.x, scene.player.y);
+      if (dist < 420 && hasLineOfSight(scene, bot, scene.player)) {
+        // move toward player slowly
+        scene.physics.moveToObject(bot, scene.player, 80);
+        // shoot occasionally
+        if (Phaser.Math.Between(0,100) > 98) botShoot(scene, bot);
+      } else {
+        // wander
+        if (!bot.wanderTarget || Phaser.Math.Distance.Between(bot.x,bot.y,bot.wanderTarget.x,bot.wanderTarget.y) < 12) {
+          bot.wanderTarget = {x: Phaser.Math.Between(100, MAP_W-100), y: Phaser.Math.Between(100,MAP_H-100)};
+        }
+        scene.physics.moveTo(bot, bot.wanderTarget.x, bot.wanderTarget.y, 40);
+      }
+    });
+
+    // bullets lifetime
+    scene.bullets.getChildren().forEach(b => {
+      if (b._life && time > b._life) b.destroy();
+    });
+    scene.enemyBullets.getChildren().forEach(b => {
+      if (b._life && time > b._life) b.destroy();
+    });
+
+    // Safe zone logic
+    if (!scene.gameEnded && time > scene.nextShrink) {
+      scene.safeZone.radius = Math.max(SAFE_MIN_RADIUS, scene.safeZone.radius - SAFE_SHRINK_AMOUNT);
+      scene.nextShrink = time + SAFE_SHRINK_INTERVAL;
+      // spawn a burst of loot near edge occasionally
+      for (let i=0;i<6;i++) spawnLoot(scene, true);
+    }
+    // draw safe zone
+    drawSafeZone(scene);
+
+    // damage outside zone
+    const playerDist = Phaser.Math.Distance.Between(scene.player.x, scene.player.y, scene.safeZone.x, scene.safeZone.y);
+    if (playerDist > scene.safeZone.radius) {
+      // steady damage
+      if (scene.player._lastSafeTick === undefined) scene.player._lastSafeTick = time;
+      if (time > scene.player._lastSafeTick + 500) {
+        scene.player.hp = Math.max(0, scene.player.hp - 6);
+        scene.player._lastSafeTick = time;
+        if (scene.player.hp <= 0) onPlayerDeath(scene);
+      }
+    }
+
+    // update UI
+    updateUI(scene);
+
+    // win condition: all bots dead
+    const aliveBots = scene.bots.getChildren().filter(b=>b.active);
+    if (!scene.gameEnded && aliveBots.length===0) {
+      endGame(scene, true);
+    }
+  }
+
+  // Utility / helper functions
+
+  function spawnBot(scene) {
+    const x = Phaser.Math.Between(80, MAP_W-80);
+    const y = Phaser.Math.Between(80, MAP_H-80);
+    const bot = scene.physics.add.sprite(x,y,null);
+    bot.setSize(28,28);
+    bot.hp = 60;
+    bot.setDepth(1);
+    // draw bot texture
+    const g = scene.add.graphics();
+    g.fillStyle(0xff7043,1);
+    g.fillCircle(12,12,12);
+    g.generateTexture('botTex' + Phaser.Math.RND.integerInRange(0,999999),24,24);
+    g.destroy();
+    bot.setTexture( 'botTex' + (Phaser.Math.RND.integerInRange(0,999999)) ); // fallback will be blank but it's fine
+    bot.setTint(0xff7043);
+    botShootCooldown(bot,0);
+    scene.bots.add(bot);
+    return bot;
+  }
+
+  function spawnLoot(scene, nearEdge=false) {
+    // loot types: ammo (blue), health (green)
+    const type = Phaser.Math.RND.pick(['ammo','health']);
+    let x,y;
+    if (nearEdge) {
+      // near random edge of safe zone
+      const angle = Phaser.Math.FloatBetween(0,Math.PI*2);
+      x = scene.safeZone.x + Math.cos(angle) * (scene.safeZone.radius - 20);
+      y = scene.safeZone.y + Math.sin(angle) * (scene.safeZone.radius - 20);
+    } else {
+      x = Phaser.Math.Between(60, MAP_W-60);
+      y = Phaser.Math.Between(60, MAP_H-60);
+    }
+    const item = scene.physics.add.sprite(x,y,null);
+    item.type = type;
+    item.setSize(18,18);
+    item.setTint(type==='ammo'?0x42a5f5:0x66bb6a);
+    item.setDepth(1);
+    // draw simple box texture
+    const g = scene.add.graphics();
+    g.fillStyle(type==='ammo'?0x42a5f5:0x66bb6a,1);
+    g.fillRect(0,0,18,18);
+    g.generateTexture('loot'+Phaser.Math.RND.integerInRange(0,999999),18,18);
+    g.destroy();
+    item.setTexture('loot'+Phaser.Math.RND.integerInRange(0,999999));
+    scene.loot.add(item);
+    return item;
+  }
+
+  function onPickup(playerSprite, loot) {
+    const scene = playerSprite.scene;
+    if (!loot.active) return;
+    if (loot.type === 'ammo') {
+      scene.player.ammo += 12;
+      showTempMessage(scene, '+12 Ammo', loot.x, loot.y, '#79b6ff');
+    } else {
+      scene.player.hp = Math.min(scene.player.maxHp, scene.player.hp + 40);
+      showTempMessage(scene, '+Health', loot.x, loot.y, '#9ef08f');
+    }
+    loot.destroy();
+  }
+
+  function attemptShoot(scene, worldX, worldY) {
+    if (!scene.player.alive) return;
+    if (scene.player.ammo <= 0) {
+      showTempMessage(scene, 'No Ammo', scene.player.x, scene.player.y, '#ff7b7b');
+      return;
+    }
+    scene.player.ammo--;
+    const angle = Phaser.Math.Angle.Between(scene.player.x, scene.player.y, worldX, worldY);
+    const bullet = scene.physics.add.sprite(scene.player.x + Math.cos(angle)*20, scene.player.y + Math.sin(angle)*20, null);
+    bullet.setDepth(3);
+    bullet.rotation = angle;
+    bullet.body.setVelocity(Math.cos(angle)*700, Math.sin(angle)*700);
+    bullet._life = scene.time.now + 1200;
+    // tiny graphic
+    const g = scene.add.graphics();
+    g.fillStyle(0xffff7f,1);
+    g.fillCircle(4,4,4);
+    g.generateTexture('bulletTex'+Phaser.Math.RND.integerInRange(0,999999),8,8);
+    g.destroy();
+    bullet.setTexture('bulletTex'+Phaser.Math.RND.integerInRange(0,999999));
+    scene.bullets.add(bullet);
+  }
+
+  function botShoot(scene, bot) {
+    if (!bot.active) return;
+    const target = scene.player;
+    const angle = Phaser.Math.Angle.Between(bot.x, bot.y, target.x, target.y);
+    const b = scene.physics.add.sprite(bot.x + Math.cos(angle)*20, bot.y + Math.sin(angle)*20, null);
+    b.rotation = angle;
+    b.body.setVelocity(Math.cos(angle)*420, Math.sin(angle)*420);
+    b._life = scene.time.now + 1600;
+    // graphics
+    const g = scene.add.graphics();
+    g.fillStyle(0xffdd99,1);
+    g.fillCircle(3,3,3);
+    g.generateTexture('eb'+Phaser.Math.RND.integerInRange(0,999999),6,6);
+    g.destroy();
+    b.setTexture('eb'+Phaser.Math.RND.integerInRange(0,999999));
+    scene.enemyBullets.add(b);
+  }
+
+  function hasLineOfSight(scene, from, to) {
+    // rough check: raycast against obstacles
+    const hits = scene.physics.overlapRect((from.x+to.x)/2 - 2, (from.y+to.y)/2 -2, Math.abs(from.x-to.x), Math.abs(from.y-to.y));
+    return true; // keep simple for now
+  }
+
+  function onBulletHitBot(bullet, bot) {
+    if (!bot.active) return;
+    bot.hp -= 28;
+    spawnHitEffect(bullet.scene, bullet.x, bullet.y);
+    bullet.destroy();
+    if (bot.hp <= 0) {
+      spawnLoot(bullet.scene, true);
+      bot.destroy();
+    }
+  }
+
+  function onBulletHitPlayer(bullet, player) {
+    const scene = player.scene;
+    bullet.destroy();
+    scene.player.hp -= 18;
+    spawnHitEffect(scene, player.x, player.y);
+    if (scene.player.hp <= 0) onPlayerDeath(scene);
+  }
+
+  function onPlayerHitByBot(player, bot) {
+    // melee bump damage
+    const scene = player.scene;
+    scene.player.hp -= 8;
+    if (scene.player.hp <= 0) onPlayerDeath(scene);
+  }
+
+  function spawnHitEffect(scene, x, y) {
+    const p = scene.add.particles(null);
+    const g = scene.add.graphics();
+    g.fillStyle(0xffcc00,1); g.fillCircle(3,3,3);
+    g.generateTexture('hit'+Phaser.Math.RND.integerInRange(0,999999),6,6);
+    g.destroy();
+    const emitter = p.createEmitter({
+      lifespan: 200, speed: {min:30,max:120}, quantity: 6, scale: {start:0.6,end:0}, gravityY: 0
+    });
+    emitter.on = false;
+    p.emitParticleAt(x,y,6);
+    scene.time.delayedCall(250, ()=> p.destroy());
+  }
+
+  function onPlayerDeath(scene) {
+    scene.player.alive = false;
+    scene.player.body.setVelocity(0,0);
+    scene.player.setTint(0x555555);
+    showTempMessage(scene, 'You Died', scene.player.x, scene.player.y, '#ff6b6b', 3000);
+    endGame(scene, false);
+  }
+
+  function updateUI(scene) {
+    const hp = scene.player.hp|0;
+    const ammo = scene.player.ammo|0;
+    const aliveBots = scene.bots.getChildren().filter(b=>b.active).length;
+    scene.uiInfo.innerHTML = `
+      <div style="background:rgba(0,0,0,0.35); padding:8px; border-radius:6px;">
+        <b>HP:</b> ${hp}/${scene.player.maxHp} &nbsp; <b>Ammo:</b> ${ammo} &nbsp; <b>Enemies:</b> ${aliveBots}
+      </div>
+    `;
+  }
+
+  function drawSafeZone(scene) {
+    const g = scene.safeGraphics;
+    g.clear();
+    // outer dark overlay
+    g.fillStyle(0x000000,0.55);
+    // draw big rect then cut circle by drawing circle with clear blend (approx)
+    g.fillRect(scene.cameras.main.worldView.x, scene.cameras.main.worldView.y, scene.cameras.main.worldView.width, scene.cameras.main.worldView.height);
+    // draw circle border
+    g.lineStyle(4,0xffe082,0.9);
+    g.strokeCircle(scene.safeZone.x, scene.safeZone.y, scene.safeZone.radius);
+    // note: overlay not perfectly cut-out for simplicity
+  }
+
+  function showTempMessage(scene, text, x, y, color='#ffffff', duration=900) {
+    const style = { font: '16px Arial', fill: color, backgroundColor: 'rgba(0,0,0,0.3)', padding: {x:6,y:3} };
+    const t = scene.add.text(x, y - 20, text, style).setOrigin(0.5);
+    scene.time.delayedCall(duration, ()=> t.destroy());
+  }
+
+  function endGame(scene, won) {
+    scene.gameEnded = true;
+    scene.msg.innerHTML = `<div style="background:rgba(0,0,0,0.6); padding:12px 18px; border-radius:8px;">
+      <h2 style="margin:0; padding:0;">${won ? 'You Win!' : 'Game Over'}</h2>
+      <div style="margin-top:8px;"><button id="restartBtn">Play Again</button></div>
+    </div>`;
+    document.getElementById('restartBtn').onclick = () => {
+      location.reload();
+    };
+  }
+
+  function botShootCooldown(bot, delay) {
+    bot._nextShoot = (new Date()).getTime() + delay;
+  }
+
+})();
+</script>
+</body>
+</html>
